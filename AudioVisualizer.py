@@ -48,6 +48,12 @@ class VisualizerConfig:
     db_ceiling: float = -20.0         # dBFS ceiling for visualization
     window: str = "hann"              # window function used before FFT
     update_hz: float = 30.0           # target UI refresh rate
+    # New: visualization modes
+    mode: str = "bars"               # 'bars' (default) or 'spectrogram'
+    spec_seconds: float = 8.0         # time window length for spectrogram (seconds)
+    spec_colormap: str = "magma"     # matplotlib colormap name
+    spec_vmin: Optional[float] = None # override vmin for spectrogram color scale (dB)
+    spec_vmax: Optional[float] = None # override vmax for spectrogram color scale (dB)
 
 
 class AudioVisualizer:
@@ -123,8 +129,6 @@ class AudioVisualizer:
     # -------------------- Start/Stop --------------------
     def start(self):
         import matplotlib
-        # Let matplotlib choose an appropriate interactive backend
-        # Remove the 'Agg' backend specification to allow interactive display
         import matplotlib.pyplot as plt
         from matplotlib.animation import FuncAnimation
 
@@ -138,18 +142,68 @@ class AudioVisualizer:
             samplerate = int(self.cfg.samplerate or info.get('default_samplerate', 44100) or 44100)
 
         freqs, window, n_fft = self._prepare_fft_params(samplerate)
+        n_bins = len(freqs)
 
         # Matplotlib figure setup
         fig, ax = plt.subplots(figsize=(10, 5))
-        ax.set_title("Audio FFT (Microphone)")
-        ax.set_xlabel("Frequency (Hz)")
-        ax.set_ylabel("Level (dBFS)")
-        # Initialize bar container
-        y_init = np.full_like(freqs, fill_value=self.cfg.db_floor, dtype=float)
-        bars = ax.bar(freqs, y_init, width=freqs[1] - freqs[0] if len(freqs) > 1 else 10.0, align='edge')
-        ax.set_xlim(0, freqs[-1] if len(freqs) else samplerate / 2)
-        ax.set_ylim(self.cfg.db_floor, self.cfg.db_ceiling)
-        ax.grid(True, which='both', axis='both', alpha=0.2)
+
+        # State for modes
+        mode = [self.cfg.mode]  # list to allow closure mutation
+        bars = [None]
+        img = [None]
+        spec_buf = [None]
+        t_extent = [self.cfg.spec_seconds]
+
+        def build_bars():
+            ax.clear()
+            ax.set_title("Audio FFT (Bars)")
+            ax.set_xlabel("Frequency (Hz)")
+            ax.set_ylabel("Level (dBFS)")
+            y_init = np.full(n_bins, fill_value=self.cfg.db_floor, dtype=float)
+            width = (freqs[1] - freqs[0]) if n_bins > 1 else (samplerate / 2.0)
+            bars[0] = ax.bar(freqs, y_init, width=width, align='edge')
+            ax.set_xlim(0, freqs[-1] if n_bins else samplerate / 2)
+            ax.set_ylim(self.cfg.db_floor, self.cfg.db_ceiling)
+            ax.grid(True, which='both', axis='both', alpha=0.2)
+
+        def build_spectrogram():
+            ax.clear()
+            # Spectrogram look: hide axes for a "pure visualization" feel
+            ax.set_title("Audio Spectrogram (Real-time)")
+            ax.set_axis_off()
+            time_bins = max(10, int(self.cfg.spec_seconds * max(1.0, self.cfg.update_hz)))
+            buf = np.full((n_bins, time_bins), fill_value=self.cfg.db_floor, dtype=np.float32)
+            spec_buf[0] = buf
+            vmin = self.cfg.spec_vmin if self.cfg.spec_vmin is not None else self.cfg.db_floor
+            vmax = self.cfg.spec_vmax if self.cfg.spec_vmax is not None else self.cfg.db_ceiling
+            # imshow expects (rows, cols); map frequency -> rows, time -> cols
+            img[0] = ax.imshow(
+                buf,
+                origin='lower',
+                aspect='auto',
+                interpolation='nearest',
+                cmap=self.cfg.spec_colormap,
+                vmin=vmin,
+                vmax=vmax,
+                extent=[0, self.cfg.spec_seconds, freqs[0] if n_bins else 0, freqs[-1] if n_bins else samplerate/2],
+            )
+            t_extent[0] = self.cfg.spec_seconds
+
+        def rebuild_view():
+            if mode[0] == 'spectrogram':
+                build_spectrogram()
+            else:
+                build_bars()
+            fig.canvas.draw_idle()
+
+        rebuild_view()
+
+        # Keypress handler to toggle modes
+        def on_key(event):
+            if event.key == 'm':
+                mode[0] = 'spectrogram' if mode[0] != 'spectrogram' else 'bars'
+                rebuild_view()
+        fig.canvas.mpl_connect('key_press_event', on_key)
 
         # Audio stream
         self._stream = sd.InputStream(
@@ -162,14 +216,7 @@ class AudioVisualizer:
         )
         self._stream.start()
 
-        # Animation update function
-        def update(_frame_idx):
-            now = time.time()
-            # Try to maintain ~update_hz refresh
-            if now - self._last_update < (1.0 / max(1.0, self.cfg.update_hz)):
-                return bars
-            self._last_update = now
-
+        def compute_frame():
             # Pull all queued chunks, keep only the last few to reduce latency
             chunks = []
             try:
@@ -178,7 +225,7 @@ class AudioVisualizer:
             except queue.Empty:
                 pass
             if not chunks:
-                return bars
+                return None
             audio = chunks[-1]
 
             # Zero-pad or trim to n_fft
@@ -189,43 +236,62 @@ class AudioVisualizer:
             else:
                 audio = audio[:n_fft]
 
-            # Apply window and FFT
             windowed = audio * window
             spectrum = np.fft.rfft(windowed, n=n_fft)
             mag = np.abs(spectrum)
-
-            # Normalize to dBFS (relative to full-scale 1.0 float)
             eps = 1e-12
             mag_db = 20 * np.log10(np.maximum(mag, eps))
 
-            # Optional smoothing (EMA)
             if self._mag_smooth is None or self._mag_smooth.shape != mag_db.shape:
                 self._mag_smooth = mag_db
             else:
                 alpha = float(np.clip(self.cfg.smoothing, 0.0, 0.999))
                 self._mag_smooth = alpha * self._mag_smooth + (1 - alpha) * mag_db
 
-            # Clip to plotting range and, if freq_max set, slice bins
+            # Slice to freq_max if needed
             plot_vals = self._mag_smooth
             if self.cfg.freq_max is not None:
                 max_bin = int(np.searchsorted(np.fft.rfftfreq(n_fft, 1.0 / samplerate), self.cfg.freq_max))
                 plot_vals = plot_vals[:max_bin]
+            return plot_vals
 
-            # Update bars
-            for rect, h in zip(bars, plot_vals):
-                rect.set_height(float(np.clip(h, self.cfg.db_floor, self.cfg.db_ceiling)))
+        # Animation update function
+        def update(_frame_idx):
+            now = time.time()
+            if now - self._last_update < (1.0 / max(1.0, self.cfg.update_hz)):
+                return ()
+            self._last_update = now
 
-            return bars
+            frame = compute_frame()
+            if frame is None:
+                return ()
+
+            if mode[0] == 'spectrogram' and img[0] is not None and spec_buf[0] is not None:
+                buf = spec_buf[0]
+                if buf.shape[0] != len(frame):
+                    # Rebuild spectrogram if freq bins changed for any reason
+                    build_spectrogram()
+                    buf = spec_buf[0]
+                # roll left and insert newest column at end
+                buf[:, :-1] = buf[:, 1:]
+                buf[:, -1] = np.clip(frame, self.cfg.db_floor, self.cfg.db_ceiling)
+                img[0].set_data(buf)
+                return (img[0],)
+            else:
+                # Bars
+                if bars[0] is None:
+                    build_bars()
+                for rect, h in zip(bars[0], frame):
+                    rect.set_height(float(np.clip(h, self.cfg.db_floor, self.cfg.db_ceiling)))
+                return tuple(bars[0])
 
         interval_ms = int(1000.0 / max(1.0, self.cfg.update_hz))
-        # Add save_count parameter to prevent caching warning
-        anim = FuncAnimation(fig, update, interval=interval_ms, blit=False, save_count=100)
+        anim = FuncAnimation(fig, update, interval=interval_ms, blit=False)
 
         try:
             plt.show()
         finally:
             self.stop()
-            # Prevent premature garbage collection
             _ = anim
 
     def stop(self):
@@ -257,6 +323,12 @@ def _parse_args(argv=None):
     p.add_argument("--db-ceiling", type=float, default=-20.0, help="Upper dB limit")
     p.add_argument("--window", type=str, default="hann", help="Window function: hann|hamming|blackman|rect")
     p.add_argument("--update-hz", type=float, default=30.0, help="UI refresh rate (Hz)")
+    # New mode & spectrogram options
+    p.add_argument("--mode", type=str, choices=["bars", "spectrogram"], default="bars", help="Visualization mode")
+    p.add_argument("--spec-seconds", type=float, default=8.0, help="Spectrogram time window length (seconds)")
+    p.add_argument("--spec-colormap", type=str, default="magma", help="Matplotlib colormap for spectrogram")
+    p.add_argument("--spec-vmin", type=float, default=None, help="Spectrogram color min (dB)")
+    p.add_argument("--spec-vmax", type=float, default=None, help="Spectrogram color max (dB)")
     return p.parse_args(argv)
 
 
@@ -274,6 +346,11 @@ def main(argv=None):
         db_ceiling=args.db_ceiling,
         window=args.window,
         update_hz=args.update_hz,
+        mode=args.mode,
+        spec_seconds=args.spec_seconds,
+        spec_colormap=args.spec_colormap,
+        spec_vmin=args.spec_vmin,
+        spec_vmax=args.spec_vmax,
     )
     vis = AudioVisualizer(cfg)
     vis.start()
