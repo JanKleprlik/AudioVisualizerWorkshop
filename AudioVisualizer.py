@@ -152,8 +152,6 @@ class AudioVisualizer:
         # Matplotlib figure setup
         fig, ax = plt.subplots(figsize=(10, 5))
 
-        # State for modes
-        mode = [self.cfg.mode]  # list to allow closure mutation
         # Bars mode state
         bars = [None]
         # Spectrogram state
@@ -166,70 +164,14 @@ class AudioVisualizer:
         wave_buf = [None]
         x_wave = [None]
 
-        def build_bars():
-            ax.clear()
-            ax.set_title("Audio FFT (Bars)")
-            ax.set_xlabel("Frequency (Hz)")
-            ax.set_ylabel("Level (dBFS)")
-            y_init = np.full(n_bins, fill_value=self.cfg.db_floor, dtype=float)
-            width = (freqs[1] - freqs[0]) if n_bins > 1 else (samplerate / 2.0)
-            bars[0] = ax.bar(freqs, y_init, width=width, align='edge')
-            ax.set_xlim(0, freqs[-1] if n_bins else samplerate / 2)
-            ax.set_ylim(self.cfg.db_floor, self.cfg.db_ceiling)
-            ax.grid(True, which='both', axis='both', alpha=0.2)
-
-        def build_spectrogram():
-            ax.clear()
-            # Spectrogram look: hide axes for a "pure visualization" feel
-            ax.set_title("Audio Spectrogram (Real-time)")
-            ax.set_axis_off()
-            time_bins = max(10, int(self.cfg.spec_seconds * max(1.0, self.cfg.update_hz)))
-            buf = np.full((n_bins, time_bins), fill_value=self.cfg.db_floor, dtype=np.float32)
-            spec_buf[0] = buf
-            vmin = self.cfg.spec_vmin if self.cfg.spec_vmin is not None else self.cfg.db_floor
-            vmax = self.cfg.spec_vmax if self.cfg.spec_vmax is not None else self.cfg.db_ceiling
-            # imshow expects (rows, cols); map frequency -> rows, time -> cols
-            img[0] = ax.imshow(
-                buf,
-                origin='lower',
-                aspect='auto',
-                interpolation='nearest',
-                cmap=self.cfg.spec_colormap,
-                vmin=vmin,
-                vmax=vmax,
-                extent=[0, self.cfg.spec_seconds, freqs[0] if n_bins else 0, freqs[-1] if n_bins else samplerate/2],
-            )
-            t_extent[0] = self.cfg.spec_seconds
-
-        def build_wave():
-            ax.clear()
-            ax.set_title("Audio Wave (Real-time)")
-            # Hide axes for non-graph look
-            ax.set_axis_off()
-            seconds = float(max(0.1, self.cfg.wave_seconds))
-            samples = max(256, int(seconds * samplerate))
-            wave_buf[0] = np.ones(samples, dtype=np.float32)
-            # X from -seconds to 0
-            x = np.linspace(-seconds, 0.0, samples)
-            x_wave[0] = x
-            # Y init zeros
-            (line,) = ax.plot(x, wave_buf[0], color=self.cfg.wave_color, linewidth=float(self.cfg.wave_linewidth))
-            wave_line[0] = line
-            # Optional fill under the curve
-            if self.cfg.wave_fill:
-                wave_fill_poly[0] = ax.fill_between(x, wave_buf[0], 0, color=self.cfg.wave_color, alpha=0.2)
-            else:
-                wave_fill_poly[0] = None
-            ax.set_xlim(-seconds, 0.0)
-            ax.set_ylim(-1.0, 1.0)
 
         def rebuild_view():
-            if mode[0] == 'spectrogram':
-                build_spectrogram()
-            elif mode[0] == 'wave':
-                build_wave()
+            if self.cfg.mode == 'spectrogram':
+                self.build_spectrogram(ax, n_bins, spec_buf, img, t_extent, freqs, samplerate)
+            elif self.cfg.mode == 'wave':
+                self.build_wave(ax, samplerate, wave_buf, x_wave, wave_line, wave_fill_poly)
             else:
-                build_bars()
+                self.build_bars(ax, n_bins, samplerate, freqs, bars)
             fig.canvas.draw_idle()
 
         rebuild_view()
@@ -239,10 +181,10 @@ class AudioVisualizer:
             if event.key == 'm':
                 order = ['bars', 'spectrogram', 'wave']
                 try:
-                    idx = order.index(mode[0])
+                    idx = order.index(self.cfg.mode)
                 except ValueError:
                     idx = 0
-                mode[0] = order[(idx + 1) % len(order)]
+                self.cfg.mode = order[(idx + 1) % len(order)]
                 rebuild_view()
         fig.canvas.mpl_connect('key_press_event', on_key)
 
@@ -257,7 +199,119 @@ class AudioVisualizer:
         )
         self._stream.start()
 
-        def compute_frame():
+
+
+        interval_ms = int(1000.0 / max(1.0, self.cfg.update_hz))
+        anim = FuncAnimation(fig, self.update(0, wave_buf, x_wave, ax, samplerate, wave_line, wave_fill_poly, n_fft, img, spec_buf,
+               bars, n_bins, freqs, t_extent), interval=interval_ms, blit=False)
+
+        try:
+            plt.show()
+        finally:
+            self.stop()
+            _ = anim
+
+    def build_bars(self, ax, n_bins, samplerate, freqs, bars):
+        ax.clear()
+        ax.set_title("Audio FFT (Bars)")
+        ax.set_xlabel("Frequency (Hz)")
+        ax.set_ylabel("Level (dBFS)")
+        y_init = np.full(n_bins, fill_value=self.cfg.db_floor, dtype=float)
+        width = (freqs[1] - freqs[0]) if n_bins > 1 else (samplerate / 2.0)
+        bars[0] = ax.bar(freqs, y_init, width=width, align='edge')
+        ax.set_xlim(0, freqs[-1] if n_bins else samplerate / 2)
+        ax.set_ylim(self.cfg.db_floor, self.cfg.db_ceiling)
+        ax.grid(True, which='both', axis='both', alpha=0.2)
+
+    def build_spectrogram(self, ax, n_bins, spec_buf, img, t_extent, freqs, samplerate):
+        ax.clear()
+        # Spectrogram look: hide axes for a "pure visualization" feel
+        ax.set_title("Audio Spectrogram (Real-time)")
+        ax.set_axis_off()
+        time_bins = max(10, int(self.cfg.spec_seconds * max(1.0, self.cfg.update_hz)))
+        buf = np.full((n_bins, time_bins), fill_value=self.cfg.db_floor, dtype=np.float32)
+        spec_buf[0] = buf
+        vmin = self.cfg.spec_vmin if self.cfg.spec_vmin is not None else self.cfg.db_floor
+        vmax = self.cfg.spec_vmax if self.cfg.spec_vmax is not None else self.cfg.db_ceiling
+        # imshow expects (rows, cols); map frequency -> rows, time -> cols
+        img[0] = ax.imshow(
+            buf,
+            origin='lower',
+            aspect='auto',
+            interpolation='nearest',
+            cmap=self.cfg.spec_colormap,
+            vmin=vmin,
+            vmax=vmax,
+            extent=[0, self.cfg.spec_seconds, freqs[0] if n_bins else 0, freqs[-1] if n_bins else samplerate / 2],
+        )
+        t_extent[0] = self.cfg.spec_seconds
+
+    def build_wave(self, ax, samplerate, wave_buf, x_wave, wave_line, wave_fill_poly):
+        ax.clear()
+        ax.set_title("Audio Wave (Real-time)")
+        # Hide axes for non-graph look
+        ax.set_axis_off()
+        seconds = float(max(0.1, self.cfg.wave_seconds))
+        samples = max(256, int(seconds * samplerate))
+        wave_buf[0] = np.ones(samples, dtype=np.float32)
+        # X from -seconds to 0
+        x = np.linspace(-seconds, 0.0, samples)
+        x_wave[0] = x
+        # Y init zeros
+        (line,) = ax.plot(x, wave_buf[0], color=self.cfg.wave_color, linewidth=float(self.cfg.wave_linewidth))
+        wave_line[0] = line
+        # Optional fill under the curve
+        if self.cfg.wave_fill:
+            wave_fill_poly[0] = ax.fill_between(x, wave_buf[0], 0, color=self.cfg.wave_color, alpha=0.2)
+        else:
+            wave_fill_poly[0] = None
+        ax.set_xlim(-seconds, 0.0)
+        ax.set_ylim(-1.0, 1.0)
+
+    # Animation update function
+    def update(self, _frame_idx, wave_buf, x_wave, ax, samplerate, wave_line, wave_fill_poly, n_fft, img, spec_buf,
+               bars, n_bins, freqs, t_extent):
+        now = time.time()
+        if now - self._last_update < (1.0 / max(1.0, self.cfg.update_hz)):
+            return ()
+        self._last_update = now
+
+        # Wave mode uses raw samples; bars/spec use FFT frame
+        if self.cfg.mode == 'wave':
+            # Drain queue
+            chunks = []
+            try:
+                while True:
+                    chunks.append(self._q.get_nowait())
+            except queue.Empty:
+                pass
+            if not chunks:
+                return ()
+            if wave_buf[0] is None or x_wave[0] is None:
+                self.build_wave(ax, samplerate, wave_buf, x_wave, wave_line, wave_fill_poly)
+            buf = wave_buf[0]
+            for c in chunks:
+                c = np.asarray(c, dtype=np.float32).ravel()
+                n = len(c)
+                m = len(buf)
+                if n >= m:
+                    buf[:] = c[-m:]
+                else:
+                    buf[:-n] = buf[n:]
+                    buf[-n:] = c
+            # Update artists
+            wave_line[0].set_data(x_wave[0], buf)
+            if self.cfg.wave_fill:
+                # Recreate fill for simplicity and correctness
+                if wave_fill_poly[0] is not None:
+                    try:
+                        wave_fill_poly[0].remove()
+                    except Exception:
+                        pass
+                wave_fill_poly[0] = ax.fill_between(x_wave[0], buf, 0, color=self.cfg.wave_color, alpha=0.2)
+            return (wave_line[0],) if not self.cfg.wave_fill else (wave_line[0], wave_fill_poly[0])
+
+        def compute_frame(n_fft):
             # Pull all queued chunks, keep only the last few to reduce latency
             chunks = []
             try:
@@ -296,80 +350,30 @@ class AudioVisualizer:
                 plot_vals = plot_vals[:max_bin]
             return plot_vals
 
-        # Animation update function
-        def update(_frame_idx):
-            now = time.time()
-            if now - self._last_update < (1.0 / max(1.0, self.cfg.update_hz)):
-                return ()
-            self._last_update = now
 
-            # Wave mode uses raw samples; bars/spec use FFT frame
-            if mode[0] == 'wave':
-                # Drain queue
-                chunks = []
-                try:
-                    while True:
-                        chunks.append(self._q.get_nowait())
-                except queue.Empty:
-                    pass
-                if not chunks:
-                    return ()
-                if wave_buf[0] is None or x_wave[0] is None:
-                    build_wave()
-                buf = wave_buf[0]
-                for c in chunks:
-                    c = np.asarray(c, dtype=np.float32).ravel()
-                    n = len(c)
-                    m = len(buf)
-                    if n >= m:
-                        buf[:] = c[-m:]
-                    else:
-                        buf[:-n] = buf[n:]
-                        buf[-n:] = c
-                # Update artists
-                wave_line[0].set_data(x_wave[0], buf)
-                if self.cfg.wave_fill:
-                    # Recreate fill for simplicity and correctness
-                    if wave_fill_poly[0] is not None:
-                        try:
-                            wave_fill_poly[0].remove()
-                        except Exception:
-                            pass
-                    wave_fill_poly[0] = ax.fill_between(x_wave[0], buf, 0, color=self.cfg.wave_color, alpha=0.2)
-                return (wave_line[0],) if not self.cfg.wave_fill else (wave_line[0], wave_fill_poly[0])
+        # Compute FFT frame for other modes
+        frame = compute_frame(n_fft)
+        if frame is None:
+            return ()
 
-            # Compute FFT frame for other modes
-            frame = compute_frame()
-            if frame is None:
-                return ()
-
-            if mode[0] == 'spectrogram' and img[0] is not None and spec_buf[0] is not None:
+        if self.cfg.mode == 'spectrogram' and img[0] is not None and spec_buf[0] is not None:
+            buf = spec_buf[0]
+            if buf.shape[0] != len(frame):
+                # Rebuild spectrogram if freq bins changed for any reason
+                self.build_spectrogram(ax, n_bins, spec_buf, img, t_extent, freqs, samplerate)
                 buf = spec_buf[0]
-                if buf.shape[0] != len(frame):
-                    # Rebuild spectrogram if freq bins changed for any reason
-                    build_spectrogram()
-                    buf = spec_buf[0]
-                # roll left and insert newest column at end
-                buf[:, :-1] = buf[:, 1:]
-                buf[:, -1] = np.clip(frame, self.cfg.db_floor, self.cfg.db_ceiling)
-                img[0].set_data(buf)
-                return (img[0],)
-            else:
-                # Bars
-                if bars[0] is None:
-                    build_bars()
-                for rect, h in zip(bars[0], frame):
-                    rect.set_height(float(np.clip(h, self.cfg.db_floor, self.cfg.db_ceiling)))
-                return tuple(bars[0])
-
-        interval_ms = int(1000.0 / max(1.0, self.cfg.update_hz))
-        anim = FuncAnimation(fig, update, interval=interval_ms, blit=False)
-
-        try:
-            plt.show()
-        finally:
-            self.stop()
-            _ = anim
+            # roll left and insert newest column at end
+            buf[:, :-1] = buf[:, 1:]
+            buf[:, -1] = np.clip(frame, self.cfg.db_floor, self.cfg.db_ceiling)
+            img[0].set_data(buf)
+            return (img[0],)
+        else:
+            # Bars
+            if bars[0] is None:
+                self.build_bars(ax, n_bins, samplerate, freqs, bars)
+            for rect, h in zip(bars[0], frame):
+                rect.set_height(float(np.clip(h, self.cfg.db_floor, self.cfg.db_ceiling)))
+            return tuple(bars[0])
 
     def stop(self):
         self._stop_evt.set()
