@@ -446,6 +446,9 @@ def main(argv=None):
     vis = AudioVisualizer(cfg)
     vis.start()
 
+    #keep stopping until stopped
+    while True:
+        vis.stop()
 
 if __name__ == "__main__":
     try:
