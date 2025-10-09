@@ -49,11 +49,16 @@ class VisualizerConfig:
     window: str = "hann"              # window function used before FFT
     update_hz: float = 30.0           # target UI refresh rate
     # New: visualization modes
-    mode: str = "bars"               # 'bars' (default) or 'spectrogram'
+    mode: str = "bars"               # 'bars' (default) or 'spectrogram' or 'wave'
     spec_seconds: float = 8.0         # time window length for spectrogram (seconds)
     spec_colormap: str = "magma"     # matplotlib colormap name
     spec_vmin: Optional[float] = None # override vmin for spectrogram color scale (dB)
     spec_vmax: Optional[float] = None # override vmax for spectrogram color scale (dB)
+    # Wave mode options
+    wave_seconds: float = 3.0         # time window length for waveform (seconds)
+    wave_color: str = "#00e5ff"      # line color for waveform
+    wave_linewidth: float = 1.5       # line width for waveform
+    wave_fill: bool = False           # fill area under curve for waveform
 
 
 class AudioVisualizer:
@@ -149,10 +154,17 @@ class AudioVisualizer:
 
         # State for modes
         mode = [self.cfg.mode]  # list to allow closure mutation
+        # Bars mode state
         bars = [None]
+        # Spectrogram state
         img = [None]
         spec_buf = [None]
         t_extent = [self.cfg.spec_seconds]
+        # Wave mode state
+        wave_line = [None]
+        wave_fill_poly = [None]
+        wave_buf = [None]
+        x_wave = [None]
 
         def build_bars():
             ax.clear()
@@ -189,9 +201,33 @@ class AudioVisualizer:
             )
             t_extent[0] = self.cfg.spec_seconds
 
+        def build_wave():
+            ax.clear()
+            ax.set_title("Audio Wave (Real-time)")
+            # Hide axes for non-graph look
+            ax.set_axis_off()
+            seconds = float(max(0.1, self.cfg.wave_seconds))
+            samples = max(256, int(seconds * samplerate))
+            wave_buf[0] = np.zeros(samples, dtype=np.float32)
+            # X from -seconds to 0
+            x = np.linspace(-seconds, 0.0, samples)
+            x_wave[0] = x
+            # Y init zeros
+            (line,) = ax.plot(x, wave_buf[0], color=self.cfg.wave_color, linewidth=float(self.cfg.wave_linewidth))
+            wave_line[0] = line
+            # Optional fill under the curve
+            if self.cfg.wave_fill:
+                wave_fill_poly[0] = ax.fill_between(x, wave_buf[0], 0, color=self.cfg.wave_color, alpha=0.2)
+            else:
+                wave_fill_poly[0] = None
+            ax.set_xlim(-seconds, 0.0)
+            ax.set_ylim(-1.0, 1.0)
+
         def rebuild_view():
             if mode[0] == 'spectrogram':
                 build_spectrogram()
+            elif mode[0] == 'wave':
+                build_wave()
             else:
                 build_bars()
             fig.canvas.draw_idle()
@@ -201,7 +237,12 @@ class AudioVisualizer:
         # Keypress handler to toggle modes
         def on_key(event):
             if event.key == 'm':
-                mode[0] = 'spectrogram' if mode[0] != 'spectrogram' else 'bars'
+                order = ['bars', 'spectrogram', 'wave']
+                try:
+                    idx = order.index(mode[0])
+                except ValueError:
+                    idx = 0
+                mode[0] = order[(idx + 1) % len(order)]
                 rebuild_view()
         fig.canvas.mpl_connect('key_press_event', on_key)
 
@@ -262,6 +303,42 @@ class AudioVisualizer:
                 return ()
             self._last_update = now
 
+            # Wave mode uses raw samples; bars/spec use FFT frame
+            if mode[0] == 'wave':
+                # Drain queue
+                chunks = []
+                try:
+                    while True:
+                        chunks.append(self._q.get_nowait())
+                except queue.Empty:
+                    pass
+                if not chunks:
+                    return ()
+                if wave_buf[0] is None or x_wave[0] is None:
+                    build_wave()
+                buf = wave_buf[0]
+                for c in chunks:
+                    c = np.asarray(c, dtype=np.float32).ravel()
+                    n = len(c)
+                    m = len(buf)
+                    if n >= m:
+                        buf[:] = c[-m:]
+                    else:
+                        buf[:-n] = buf[n:]
+                        buf[-n:] = c
+                # Update artists
+                wave_line[0].set_data(x_wave[0], buf)
+                if self.cfg.wave_fill:
+                    # Recreate fill for simplicity and correctness
+                    if wave_fill_poly[0] is not None:
+                        try:
+                            wave_fill_poly[0].remove()
+                        except Exception:
+                            pass
+                    wave_fill_poly[0] = ax.fill_between(x_wave[0], buf, 0, color=self.cfg.wave_color, alpha=0.2)
+                return (wave_line[0],) if not self.cfg.wave_fill else (wave_line[0], wave_fill_poly[0])
+
+            # Compute FFT frame for other modes
             frame = compute_frame()
             if frame is None:
                 return ()
@@ -323,12 +400,18 @@ def _parse_args(argv=None):
     p.add_argument("--db-ceiling", type=float, default=-20.0, help="Upper dB limit")
     p.add_argument("--window", type=str, default="hann", help="Window function: hann|hamming|blackman|rect")
     p.add_argument("--update-hz", type=float, default=30.0, help="UI refresh rate (Hz)")
-    # New mode & spectrogram options
-    p.add_argument("--mode", type=str, choices=["bars", "spectrogram"], default="bars", help="Visualization mode")
+    # New mode & visualization options
+    p.add_argument("--mode", type=str, choices=["bars", "spectrogram", "wave"], default="bars", help="Visualization mode")
+    # Spectrogram
     p.add_argument("--spec-seconds", type=float, default=8.0, help="Spectrogram time window length (seconds)")
     p.add_argument("--spec-colormap", type=str, default="magma", help="Matplotlib colormap for spectrogram")
     p.add_argument("--spec-vmin", type=float, default=None, help="Spectrogram color min (dB)")
     p.add_argument("--spec-vmax", type=float, default=None, help="Spectrogram color max (dB)")
+    # Waveform
+    p.add_argument("--wave-seconds", type=float, default=3.0, help="Waveform time window length (seconds)")
+    p.add_argument("--wave-color", type=str, default="#00e5ff", help="Waveform line color")
+    p.add_argument("--wave-linewidth", type=float, default=1.5, help="Waveform line width")
+    p.add_argument("--wave-fill", action="store_true", help="Fill area under waveform")
     return p.parse_args(argv)
 
 
@@ -351,6 +434,10 @@ def main(argv=None):
         spec_colormap=args.spec_colormap,
         spec_vmin=args.spec_vmin,
         spec_vmax=args.spec_vmax,
+        wave_seconds=args.wave_seconds,
+        wave_color=args.wave_color,
+        wave_linewidth=args.wave_linewidth,
+        wave_fill=args.wave_fill,
     )
     vis = AudioVisualizer(cfg)
     vis.start()
