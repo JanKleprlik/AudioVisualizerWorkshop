@@ -1,21 +1,3 @@
-# Demo01: AudioVisualizer runner
-# - code completion
-#   - full line -> local model
-#   - multiline completion -> Mellum
-# - cmd + /
-# - AI assistant
-#   - chat
-#   - agents
-#   - MCP servers -> just google them
-#   - Apply
-#   - errors
-#   - @aware
-#   - have problem -> select -> apply!
-# - generate tests
-# - 
-# -> film this shit
-
-
 def foo():
     pass
 
