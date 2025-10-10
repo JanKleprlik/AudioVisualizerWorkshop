@@ -208,7 +208,7 @@ class AudioVisualizer:
             ax.set_axis_off()
             seconds = float(max(0.1, self.cfg.wave_seconds))
             samples = max(256, int(seconds * samplerate))
-            wave_buf[0] = np.ones(samples, dtype=np.float32)
+            wave_buf[0] = np.zeros(samples, dtype=np.float32)
             # X from -seconds to 0
             x = np.linspace(-seconds, 0.0, samples)
             x_wave[0] = x
